@@ -274,24 +274,23 @@ nonisolated final class FileBodyStreamFailureBox: @unchecked Sendable {
 }
 
 final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private struct State {
-        var continuation: CheckedContinuation<RESTResponse, any Error>?
-        /// Linux-only owned session. swift-corelibs-foundation does not deliver
-        /// task-specific delegates, so Linux creates a one-shot session with `self`
-        /// as the session delegate and finishes it when the transfer ends.
-        var ownedSession: URLSession?
-        var task: URLSessionDataTask?
+    private struct ResponseBuffer {
         var response: HTTPURLResponse?
         var data = Data()
         var limit = 0
-        var completed = false
-        var cancelled = false
         var retainBody = true
     }
 
-    private struct CancellationResources {
-        let continuation: CheckedContinuation<RESTResponse, any Error>?
-        let task: URLSessionDataTask?
+    private enum Phase {
+        case waitingToStart
+        case running(Transfer)
+        case finished
+    }
+
+    private struct Transfer {
+        let continuation: CheckedContinuation<RESTResponse, any Error>
+        let task: URLSessionDataTask
+        /// Only Linux owns a per-request session.
         let ownedSession: URLSession?
     }
 
@@ -302,7 +301,8 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     private let lock = NSLock()
-    private var state = State()
+    private var phase = Phase.waitingToStart
+    private var buffer = ResponseBuffer()
     private let successResponseLimit: Int
     private let errorResponseLimit: Int
     private let redirectDelegate: SameOriginRedirectDelegate
@@ -347,24 +347,20 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let task = lock.withLock { () -> URLSessionDataTask? in
-                    guard !state.cancelled else { return nil }
+                    guard case .waitingToStart = phase else { return nil }
                     #if os(Linux)
-                    let owned = URLSession(
+                    let ownedSession = URLSession(
                         configuration: session.configuration,
                         delegate: self,
                         delegateQueue: session.delegateQueue
                     )
-                    let task = owned.dataTask(with: request)
-                    state.continuation = continuation
-                    state.ownedSession = owned
-                    state.task = task
-                    return task
+                    let task = ownedSession.dataTask(with: request)
+                    phase = .running(Transfer(continuation: continuation, task: task, ownedSession: ownedSession))
                     #else
                     let task = session.dataTask(with: request)
-                    state.continuation = continuation
-                    state.task = task
-                    return task
+                    phase = .running(Transfer(continuation: continuation, task: task, ownedSession: nil))
                     #endif
+                    return task
                 }
                 guard let task else {
                     continuation.resume(throwing: CancellationError())
@@ -422,12 +418,12 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
         }
 
         lock.withLock {
-            guard !state.completed else { return }
-            state.response = http
-            state.limit = limit
-            state.retainBody = retainBody
+            guard case .running = phase else { return }
+            buffer.response = http
+            buffer.limit = limit
+            buffer.retainBody = retainBody
             if retainBody, http.expectedContentLength > 0 {
-                state.data.reserveCapacity(Int(http.expectedContentLength))
+                buffer.data.reserveCapacity(Int(http.expectedContentLength))
             }
         }
 
@@ -454,24 +450,24 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let shouldRetain = lock.withLock { state.retainBody }
+        let shouldRetain = lock.withLock { buffer.retainBody }
         guard shouldRetain else {
             forwardDidReceiveData(session, dataTask: dataTask, data: data)
             return
         }
         let receipt = lock.withLock { () -> DataReceipt in
-            guard !state.completed, let response = state.response else { return .ignored }
-            guard data.count <= state.limit - state.data.count else {
+            guard case .running = phase, let response = buffer.response else { return .ignored }
+            guard data.count <= buffer.limit - buffer.data.count else {
                 let declared = response.expectedContentLength >= 0 ? response.expectedContentLength : nil
                 return .overflow(RESTResponseTooLargeError(
                     statusCode: response.statusCode,
-                    limit: state.limit,
+                    limit: buffer.limit,
                     phase: .body,
                     declaredContentLength: declared,
-                    observedByteCount: state.data.count
+                    observedByteCount: buffer.data.count
                 ))
             }
-            state.data.append(data)
+            buffer.data.append(data)
             return .accepted
         }
         switch receipt {
@@ -507,10 +503,10 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
             return
         }
         let result = lock.withLock { () -> RESTResponse? in
-            guard let response = state.response else { return nil }
+            guard let response = buffer.response else { return nil }
             let headers = URLSessionTransport.responseHeaders(from: response)
             return RESTResponse(
-                data: state.data,
+                data: buffer.data,
                 statusCode: response.statusCode,
                 headers: headers,
                 url: response.url
@@ -533,41 +529,27 @@ final class BoundedURLSessionLoader: NSObject, URLSessionDataDelegate, @unchecke
         #endif
     }
 
-    private func cancel() {
-        let resources = lock.withLock { () -> CancellationResources in
-            state.cancelled = true
-            guard !state.completed else {
-                return CancellationResources(continuation: nil, task: nil, ownedSession: nil)
-            }
-            state.completed = true
-            let result = CancellationResources(
-                continuation: state.continuation,
-                task: state.task,
-                ownedSession: state.ownedSession
-            )
-            state.continuation = nil
-            state.task = nil
-            state.ownedSession = nil
-            return result
+    private func finish() -> Transfer? {
+        lock.withLock {
+            let previous = phase
+            phase = .finished
+            guard case let .running(transfer) = previous else { return nil }
+            return transfer
         }
-        resources.task?.cancel()
-        resources.ownedSession?.invalidateAndCancel()
-        resources.continuation?.resume(throwing: CancellationError())
+    }
+
+    private func cancel() {
+        guard let transfer = finish() else { return }
+        transfer.task.cancel()
+        transfer.ownedSession?.invalidateAndCancel()
+        transfer.continuation.resume(throwing: CancellationError())
     }
 
     private func complete(_ result: Result<RESTResponse, any Error>) {
-        let resources = lock.withLock { () -> (CheckedContinuation<RESTResponse, any Error>?, URLSession?) in
-            guard !state.completed else { return (nil, nil) }
-            state.completed = true
-            let pair = (state.continuation, state.ownedSession)
-            state.continuation = nil
-            state.task = nil
-            state.ownedSession = nil
-            return pair
-        }
+        guard let transfer = finish() else { return }
         // Only Linux owns a per-request session; never invalidate the caller's session.
-        resources.1?.finishTasksAndInvalidate()
-        resources.0?.resume(with: result)
+        transfer.ownedSession?.finishTasksAndInvalidate()
+        transfer.continuation.resume(with: result)
     }
 }
 
