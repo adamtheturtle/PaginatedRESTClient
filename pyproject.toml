@@ -1,0 +1,3 @@
+[dependency-groups]
+
+dev = ["no-tuple-returns==2026.12.6"]
