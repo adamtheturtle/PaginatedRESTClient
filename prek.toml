@@ -1,0 +1,15 @@
+[[repos]]
+repo = "local"
+hooks = [
+  {
+    id = "no-tuple-returns",
+    name = "no-tuple-returns",
+    entry = "uv run --python 3.14 --locked --group=dev no-tuple-returns",
+    language = "python",
+    additional_dependencies = ["uv==0.13.0"],
+    files = { glob = "scripts/vendor_vale_ai_tells.py" },
+    types_or = ["python", "pyi"],
+    stages = ["pre-commit"],
+    require_serial = true,
+  },
+]

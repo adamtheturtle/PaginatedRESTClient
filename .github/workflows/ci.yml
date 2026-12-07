@@ -154,5 +154,8 @@ jobs:
       # Null-delimited paths keep Markdown filenames with whitespace lintable (issue #161).
       - name: Check vendored Vale version
         run: python3 scripts/vendor_vale_ai_tells.py --check
+
+      - name: Check Python tuple returns
+        run: uvx --python 3.14 prek==0.5.12 run no-tuple-returns --all-files
       - name: Lint prose
         run: git ls-files -z -- '*.md' | xargs -0 --no-run-if-empty uvx vale@3.26.0.1
