@@ -157,5 +157,8 @@ jobs:
 
       - name: Check Python tuple returns
         run: uvx --python 3.14 prek==0.5.12 run no-tuple-returns --all-files
+
+      - name: Check Python docstrings
+        run: uvx --python 3.14 prek==0.5.12 run pydoclint --all-files
       - name: Lint prose
         run: git ls-files -z -- '*.md' | xargs -0 --no-run-if-empty uvx vale@3.26.0.1
