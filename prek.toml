@@ -4,6 +4,7 @@ hooks = [
   {
     id = "no-tuple-returns",
     name = "no-tuple-returns",
+    # Pin Python to match uv.lock because this project omits requires-python.
     entry = "uv run --python 3.14 --locked --group=dev no-tuple-returns",
     language = "python",
     additional_dependencies = ["uv==0.13.0"],
